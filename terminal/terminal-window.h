@@ -179,6 +179,20 @@ GtkWidget *
 terminal_window_get_notebook (TerminalWindow *window);
 
 GtkWidget *
+terminal_window_get_panel_area (TerminalWindow *window);
+
+gboolean
+terminal_window_is_split (TerminalWindow *window);
+
+void
+terminal_window_set_action_widget (TerminalWindow *window,
+                                   GtkWidget *widget);
+
+void
+terminal_window_set_show_border (TerminalWindow *window,
+                                 gboolean show_border);
+
+GtkWidget *
 terminal_window_get_preferences_dialog (TerminalWindow *window);
 const gchar *
 terminal_window_get_font (TerminalWindow *window);

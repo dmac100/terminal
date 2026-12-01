@@ -2349,6 +2349,13 @@ terminal_screen_set_window_geometry_hints (TerminalScreen *screen,
   g_return_if_fail (gtk_widget_get_realized (GTK_WIDGET (screen)));
   g_return_if_fail (gtk_widget_get_realized (GTK_WIDGET (window)));
 
+  /* a split window can't follow the character grid of one terminal */
+  if (TERMINAL_IS_WINDOW (window) && terminal_window_is_split (TERMINAL_WINDOW (window)))
+    {
+      gtk_window_set_geometry_hints (window, NULL, NULL, 0);
+      return;
+    }
+
   terminal_screen_get_geometry (screen, &char_width, &char_height, NULL, NULL);
   terminal_screen_get_size (screen, &grid_width, &grid_height);
 
@@ -2404,6 +2411,10 @@ terminal_screen_force_resize_window (TerminalScreen *screen,
   g_return_if_fail (GTK_IS_WINDOW (window));
 
   terminal_screen_set_window_geometry_hints (screen, window);
+
+  /* nor is it resized to fit one terminal */
+  if (TERMINAL_IS_WINDOW (window) && terminal_window_is_split (TERMINAL_WINDOW (window)))
+    return;
 
   gtk_widget_get_preferred_size (terminal_window_get_vbox (TERMINAL_WINDOW (window)), NULL, &vbox_requisition);
   gtk_widget_get_preferred_size (screen->terminal, NULL, &terminal_requisition);
@@ -2829,6 +2840,15 @@ terminal_screen_get_tab_label (TerminalScreen *screen)
 
   /* update orientation */
   terminal_screen_update_label_orientation (screen);
+
+  /* a tab moved to another panel keeps its title color */
+  if (screen->custom_title_color != NULL)
+    {
+      GdkRGBA color;
+
+      if (gdk_rgba_parse (&color, screen->custom_title_color))
+        terminal_screen_set_tab_label_color (screen, &color);
+    }
 
   /* respect the show/hide buttons option */
   g_object_bind_property (G_OBJECT (screen->preferences), "misc-tab-close-buttons",

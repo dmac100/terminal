@@ -10,6 +10,8 @@ terminal_sources = [
   'terminal-image-loader.h',
   'terminal-options.c',
   'terminal-options.h',
+  'terminal-panels.c',
+  'terminal-panels.h',
   'terminal-preferences-dialog.c',
   'terminal-preferences-dialog.h',
   'terminal-preferences.c',

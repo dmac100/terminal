@@ -39,6 +39,7 @@
 #include "terminal-enum-types.h"
 #include "terminal-marshal.h"
 #include "terminal-options.h"
+#include "terminal-panels.h"
 #include "terminal-preferences-dialog.h"
 #include "terminal-private.h"
 #include "terminal-search-dialog.h"
@@ -158,10 +159,6 @@ terminal_window_notebook_page_removed (GtkNotebook *notebook,
                                        guint page_num,
                                        TerminalWindow *window);
 static gboolean
-terminal_window_notebook_event_in_allocation (gint event_x,
-                                              gint event_y,
-                                              GtkWidget *widget);
-static gboolean
 terminal_window_notebook_button_press_event (GtkNotebook *notebook,
                                              GdkEventButton *event,
                                              TerminalWindow *window);
@@ -175,21 +172,44 @@ terminal_window_notebook_scroll_event (GtkNotebook *notebook,
                                        GdkEventScroll *event,
                                        TerminalWindow *window);
 #endif
+static gboolean
+terminal_window_notebook_motion_notify_event (GtkNotebook *notebook,
+                                              GdkEventMotion *event,
+                                              TerminalWindow *window);
+static gboolean
+terminal_window_notebook_grab_broken_event (GtkNotebook *notebook,
+                                            GdkEvent *event,
+                                            TerminalWindow *window);
 static void
-terminal_window_notebook_drag_data_received (GtkWidget *widget,
-                                             GdkDragContext *context,
-                                             gint x,
-                                             gint y,
-                                             GtkSelectionData *selection_data,
-                                             guint info,
-                                             guint time,
-                                             TerminalWindow *window);
-static GtkNotebook *
-terminal_window_notebook_create_window (GtkNotebook *notebook,
-                                        GtkWidget *child,
-                                        gint x,
-                                        gint y,
-                                        TerminalWindow *window);
+terminal_window_set_focus (GtkWindow *gtk_window,
+                           GtkWidget *widget);
+static GtkWidget *
+terminal_window_new_panel (TerminalWindow *window);
+static void
+terminal_window_set_active_panel (TerminalWindow *window,
+                                  GtkWidget *notebook);
+static void
+terminal_window_add_to_panel (TerminalWindow *window,
+                              GtkWidget *notebook,
+                              TerminalScreen *screen,
+                              gint position);
+static GList *
+terminal_window_get_screens (TerminalWindow *window);
+static void
+terminal_window_update_panel_styles (TerminalWindow *window);
+static void
+terminal_window_realize_screens (TerminalWindow *window);
+static void
+terminal_window_place_action_widget (TerminalWindow *window);
+static void
+terminal_window_detach_screen (TerminalWindow *window,
+                               TerminalScreen *screen,
+                               gint x,
+                               gint y);
+static void
+terminal_window_drag_end (TerminalWindow *window);
+static gboolean
+terminal_window_restore_geometry (gpointer data);
 static GtkWidget *
 terminal_window_get_context_menu (TerminalScreen *screen,
                                   TerminalWindow *window);
@@ -342,7 +362,19 @@ terminal_window_can_go_right (TerminalWindow *window);
 struct _TerminalWindowPrivate
 {
   GtkWidget *vbox;
-  GtkWidget *notebook;
+  GtkWidget *panels; /* the panel area: one notebook, or a tree of splits */
+  GtkWidget *notebook; /* the notebook of the active panel */
+  GtkWidget *action_widget; /* shown beside the tabs of the last panel */
+  gboolean bind_tab_position;
+  gboolean show_border;
+  gboolean split_geometry; /* the window has been split since its geometry hints were set */
+  guint geometry_idle_id;
+
+  /* a tab being pressed or dragged with the mouse */
+  TerminalScreen *drag_screen;
+  TerminalWindow *drop_window; /* the window showing the drop indicator */
+  gdouble drag_x, drag_y;
+  gboolean dragging;
   GtkWidget *tabs_menu; /* used for the go-to tab accelerators */
 
   /* for the drop-down to keep open with dialogs */
@@ -380,19 +412,12 @@ struct _TerminalWindowPrivate
 };
 
 static guint window_signals[LAST_SIGNAL];
-static gchar *window_notebook_group = PACKAGE_NAME;
 static GQuark tabs_menu_action_quark = 0;
 static gchar *signal_names[] = {
   NULL,
   "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM",
   "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "INCH", "IO",
   "PWR", "SYS"
-};
-
-
-
-static const GtkTargetEntry targets[] = {
-  { "GTK_NOTEBOOK_TAB", GTK_TARGET_SAME_APP, TARGET_GTK_NOTEBOOK_TAB },
 };
 
 
@@ -1074,7 +1099,6 @@ terminal_window_class_init (TerminalWindowClass *klass)
 static void
 terminal_window_init (TerminalWindow *window)
 {
-  gboolean always_show_tabs;
   GdkScreen *screen;
   GdkVisual *visual;
   GtkStyleContext *context;
@@ -1087,14 +1111,6 @@ terminal_window_init (TerminalWindow *window)
   window->priv->font = NULL;
   window->priv->zoom = TERMINAL_ZOOM_LEVEL_DEFAULT;
   window->priv->closed_tabs_list = g_queue_new ();
-
-  /* setup dnd support for widgets other than screen: menubar, toolbar, etc.*/
-  gtk_drag_dest_set (GTK_WIDGET (window),
-                     GTK_DEST_DEFAULT_MOTION | GTK_DEST_DEFAULT_HIGHLIGHT | GTK_DEST_DEFAULT_DROP,
-                     targets, G_N_ELEMENTS (targets),
-                     GDK_ACTION_COPY | GDK_ACTION_LINK | GDK_ACTION_MOVE);
-  g_signal_connect_swapped (G_OBJECT (window), "drag-data-received",
-                            G_CALLBACK (terminal_window_notebook_drag_data_received), NULL);
 
   /* try to set the rgba colormap so vte can use real transparency */
   screen = gtk_window_get_screen (GTK_WINDOW (window));
@@ -1153,49 +1169,23 @@ terminal_window_init (TerminalWindow *window)
   context = gtk_widget_get_style_context (window->priv->vbox);
   gtk_style_context_add_class (context, GTK_STYLE_CLASS_BACKGROUND);
 
-  /* allocate the notebook for the terminal screens */
-  g_object_get (G_OBJECT (window->priv->preferences), "misc-always-show-tabs", &always_show_tabs, NULL);
-#if LIBXFCE4UI_CHECK_VERSION(4, 21, 1)
-  window->priv->notebook = g_object_new (XFCE_TYPE_NOTEBOOK,
-#else
-  window->priv->notebook = g_object_new (GTK_TYPE_NOTEBOOK,
-#endif
-                                         "scrollable", TRUE,
-                                         "show-border", FALSE,
-                                         "show-tabs", always_show_tabs,
-                                         NULL);
-  gtk_widget_add_events (window->priv->notebook, GDK_SCROLL_MASK);
+  /* the panel area, which starts out as a single notebook for the terminal screens */
+  window->priv->panels = terminal_panels_new ();
+  window->priv->notebook = terminal_window_new_panel (window);
+  terminal_panels_set_root (window->priv->panels, window->priv->notebook);
   g_signal_connect_swapped (G_OBJECT (window->priv->preferences), "notify::misc-always-show-tabs",
                             G_CALLBACK (terminal_window_notebook_show_tabs), window);
 
-  /* set the notebook group id */
-  gtk_notebook_set_group_name (GTK_NOTEBOOK (window->priv->notebook), window_notebook_group);
-
   /* set notebook tabs style */
-  gtk_widget_set_name (window->priv->notebook, NOTEBOOK_NAME);
   terminal_window_update_slim_tabs (window);
 
-  /* signals */
-  g_signal_connect (G_OBJECT (window->priv->notebook), "switch-page",
-                    G_CALLBACK (terminal_window_notebook_page_switched), window);
-  g_signal_connect (G_OBJECT (window->priv->notebook), "page-removed",
-                    G_CALLBACK (terminal_window_notebook_page_removed), window);
-  g_signal_connect (G_OBJECT (window->priv->notebook), "page-added",
-                    G_CALLBACK (terminal_window_notebook_page_added), window);
-  g_signal_connect (G_OBJECT (window->priv->notebook), "create-window",
-                    G_CALLBACK (terminal_window_notebook_create_window), window);
-  g_signal_connect (G_OBJECT (window->priv->notebook), "button-press-event",
-                    G_CALLBACK (terminal_window_notebook_button_press_event), window);
-  g_signal_connect (G_OBJECT (window->priv->notebook), "button-release-event",
-                    G_CALLBACK (terminal_window_notebook_button_release_event), window);
-#if !LIBXFCE4UI_CHECK_VERSION(4, 21, 1)
-  g_signal_connect (G_OBJECT (window->priv->notebook), "scroll-event",
-                    G_CALLBACK (terminal_window_notebook_scroll_event), window);
-#endif
+  /* the panel with the keyboard focus is the active one */
+  g_signal_connect_after (G_OBJECT (window), "set-focus",
+                          G_CALLBACK (terminal_window_set_focus), NULL);
 
   gtk_box_pack_start (GTK_BOX (window->priv->vbox), window->menubar, FALSE, FALSE, 0);
   gtk_box_pack_start (GTK_BOX (window->priv->vbox), window->toolbar, FALSE, FALSE, 0);
-  gtk_box_pack_start (GTK_BOX (window->priv->vbox), window->priv->notebook, TRUE, TRUE, 0);
+  gtk_box_pack_start (GTK_BOX (window->priv->vbox), window->priv->panels, TRUE, TRUE, 0);
   gtk_widget_show_all (window->priv->vbox);
 
   /* create encoding action */
@@ -1247,6 +1237,11 @@ terminal_window_finalize (GObject *object)
   g_signal_handlers_disconnect_by_func (G_OBJECT (window->priv->preferences),
                                         G_CALLBACK (terminal_window_notebook_show_tabs), window);
 
+  terminal_window_drag_end (window);
+  if (window->priv->geometry_idle_id != 0)
+    g_source_remove (window->priv->geometry_idle_id);
+  g_clear_object (&window->priv->action_widget);
+
   if (window->priv->preferences_dialog != NULL)
     {
       g_object_weak_unref (G_OBJECT (window->priv->preferences_dialog),
@@ -1271,8 +1266,8 @@ terminal_window_delete_event (GtkWidget *widget,
                               GdkEventAny *event)
 {
   TerminalWindow *window = TERMINAL_WINDOW (widget);
-  GtkWidget *child;
-  gint n_pages, i, response;
+  GList *list, *lp;
+  gint response;
 
   response = terminal_window_confirm_close (NULL, window);
 
@@ -1282,18 +1277,19 @@ terminal_window_delete_event (GtkWidget *widget,
       /* disconnect handlers for closing Set Title dialog */
       if (window->priv->title_popover != NULL)
         {
-          n_pages = gtk_notebook_get_n_pages (GTK_NOTEBOOK (window->priv->notebook));
-          for (i = 0; i < n_pages; i++)
-            {
-              child = gtk_notebook_get_nth_page (GTK_NOTEBOOK (window->priv->notebook), i);
-              g_signal_handlers_disconnect_by_func (G_OBJECT (child),
-                                                    G_CALLBACK (title_popover_close), window);
-            }
+          list = terminal_window_get_screens (window);
+          for (lp = list; lp != NULL; lp = lp->next)
+            g_signal_handlers_disconnect_by_func (G_OBJECT (lp->data),
+                                                  G_CALLBACK (title_popover_close), window);
+          g_list_free (list);
         }
 
       /* avoid a lot of page remove calls */
-      g_signal_handlers_disconnect_by_func (G_OBJECT (window->priv->notebook),
-                                            G_CALLBACK (terminal_window_notebook_page_removed), window);
+      list = terminal_panels_list (window->priv->panels);
+      for (lp = list; lp != NULL; lp = lp->next)
+        g_signal_handlers_disconnect_by_func (G_OBJECT (lp->data),
+                                              G_CALLBACK (terminal_window_notebook_page_removed), window);
+      g_list_free (list);
 
       /* let gtk close the window */
       if (GTK_WIDGET_CLASS (terminal_window_parent_class)->delete_event != NULL)
@@ -1405,7 +1401,8 @@ terminal_window_focus_in_event (GtkWidget *widget,
   TerminalWindow *window = TERMINAL_WINDOW (widget);
 
   /* reset activity indicator for the active tab when focusing window */
-  terminal_screen_reset_activity (window->priv->active);
+  if (window->priv->active != NULL)
+    terminal_screen_reset_activity (window->priv->active);
 
   return (*GTK_WIDGET_CLASS (terminal_window_parent_class)->focus_in_event) (widget, event);
 }
@@ -1417,6 +1414,12 @@ terminal_window_key_press_event (GtkWidget *widget,
                                  GdkEventKey *event)
 {
   TerminalWindow *window = TERMINAL_WINDOW (widget);
+
+  if (window->priv->dragging && event->keyval == GDK_KEY_Escape)
+    {
+      terminal_window_drag_end (window);
+      return TRUE;
+    }
 
   if (xfce_gtk_handle_tab_accels (event, window->priv->accel_group, window, action_entries, G_N_ELEMENTS (action_entries)))
     return TRUE;
@@ -1441,24 +1444,27 @@ terminal_window_confirm_close (TerminalScreen *screen,
   gchar *message;
   gchar *markup;
   gint response;
-  gint i, n_tabs;
+  gint n_tabs;
   gboolean confirm_close;
+  GList *list, *lp;
 
   g_object_get (G_OBJECT (window->priv->preferences), "misc-confirm-close", &confirm_close, NULL);
   if (!confirm_close)
     return (screen != NULL) ? CONFIRMED_CLOSE_TAB : CONFIRMED_CLOSE_WINDOW;
 
-  n_tabs = gtk_notebook_get_n_pages (GTK_NOTEBOOK (window->priv->notebook));
+  list = terminal_window_get_screens (window);
+  n_tabs = g_list_length (list);
   confirm_close = FALSE;
-  for (i = 0; i < n_tabs; ++i)
+  for (lp = list; lp != NULL; lp = lp->next)
     {
-      TerminalScreen *tab = TERMINAL_SCREEN (gtk_notebook_get_nth_page (GTK_NOTEBOOK (window->priv->notebook), i));
+      TerminalScreen *tab = TERMINAL_SCREEN (lp->data);
       if ((screen == NULL || screen == tab) && terminal_screen_has_foreground_process (tab))
         {
           confirm_close = TRUE;
           break;
         }
     }
+  g_list_free (list);
 
   if ((screen != NULL || n_tabs < 2) && !confirm_close)
     return (screen != NULL) ? CONFIRMED_CLOSE_TAB : CONFIRMED_CLOSE_WINDOW;
@@ -1620,7 +1626,8 @@ terminal_window_set_size_force_grid (TerminalWindow *window,
   g_return_if_fail (TERMINAL_IS_SCREEN (screen));
 
   /* required to get the char height/width right */
-  if (gtk_widget_get_realized (GTK_WIDGET (screen))
+  if (!terminal_window_is_split (window)
+      && gtk_widget_get_realized (GTK_WIDGET (screen))
       && gdk_window != NULL
       && (gdk_window_get_state (gdk_window) & (GDK_WINDOW_STATE_FULLSCREEN | WINDOW_STATE_TILED)) == 0
       && !window->priv->drop_down)
@@ -1683,8 +1690,16 @@ terminal_window_notebook_page_switched (GtkNotebook *notebook,
   g_return_if_fail (TERMINAL_IS_WINDOW (window));
   g_return_if_fail (active == NULL || TERMINAL_IS_SCREEN (active));
 
+  if (GTK_WIDGET (notebook) != window->priv->notebook)
+    {
+      /* the tab shown by another panel changed */
+      if (active != NULL)
+        terminal_screen_reset_activity (active);
+      return;
+    }
+
   /* only update when really changed */
-  if (G_LIKELY (window->priv->active != active))
+  if (G_LIKELY (active != NULL && window->priv->active != active))
     {
       /* store last and set new active tab */
       window->priv->last_active = window->priv->active;
@@ -1727,7 +1742,6 @@ terminal_window_notebook_page_added (GtkNotebook *notebook,
   g_return_if_fail (TERMINAL_IS_SCREEN (child));
   g_return_if_fail (TERMINAL_IS_WINDOW (window));
   g_return_if_fail (GTK_IS_NOTEBOOK (notebook));
-  g_return_if_fail (window->priv->notebook == GTK_WIDGET (notebook));
 
   /* connect screen signals */
   g_signal_connect (G_OBJECT (screen), "get-context-menu",
@@ -1736,8 +1750,6 @@ terminal_window_notebook_page_added (GtkNotebook *notebook,
                     G_CALLBACK (terminal_window_notify_title), window);
   g_signal_connect (G_OBJECT (screen), "close-tab-request",
                     G_CALLBACK (terminal_window_close_tab_request), window);
-  g_signal_connect (G_OBJECT (screen), "drag-data-received",
-                    G_CALLBACK (terminal_window_notebook_drag_data_received), window);
 
   /* release to the grid size applies */
   gtk_widget_realize (GTK_WIDGET (screen));
@@ -1746,14 +1758,11 @@ terminal_window_notebook_page_added (GtkNotebook *notebook,
   if (window->priv->font || window->priv->zoom != TERMINAL_ZOOM_LEVEL_DEFAULT)
     terminal_screen_update_font (screen);
 
-  if (G_LIKELY (window->priv->active != NULL))
+  if (G_LIKELY (window->priv->active != NULL && window->priv->active != screen))
     {
       /* match the size of the active screen */
       terminal_screen_get_size (window->priv->active, &w, &h);
       terminal_screen_set_size (screen, w, h);
-
-      /* show the tabs when needed */
-      terminal_window_notebook_show_tabs (window);
     }
   else if (G_UNLIKELY (window->priv->drop_down))
     {
@@ -1762,11 +1771,16 @@ terminal_window_notebook_page_added (GtkNotebook *notebook,
       terminal_screen_set_size (screen, w, h);
     }
 
+  /* show the tabs when needed */
+  terminal_window_notebook_show_tabs (window);
+
   terminal_screen_widget_append_accels (TERMINAL_SCREEN (child), window->priv->accel_group);
 
   /* update the go-to accelerators */
   if (window->priv->tabs_menu != NULL)
     terminal_window_update_tabs_menu (window, window->priv->tabs_menu);
+
+  terminal_window_update_panel_styles (window);
 }
 
 
@@ -1779,7 +1793,9 @@ terminal_window_notebook_page_removed (GtkNotebook *notebook,
 {
   GtkWidget *new_page;
   gint new_page_num;
-  gint npages;
+  GList *list;
+  guint n_panels;
+  gboolean panel_removed = FALSE;
 
   g_return_if_fail (TERMINAL_IS_SCREEN (child));
   g_return_if_fail (TERMINAL_IS_WINDOW (window));
@@ -1794,21 +1810,43 @@ terminal_window_notebook_page_removed (GtkNotebook *notebook,
                                         terminal_window_notify_title, window);
   g_signal_handlers_disconnect_by_func (G_OBJECT (child),
                                         terminal_window_close_tab_request, window);
-  g_signal_handlers_disconnect_by_func (G_OBJECT (child),
-                                        terminal_window_notebook_drag_data_received, window);
 
-  /* set tab visibility */
-  npages = gtk_notebook_get_n_pages (GTK_NOTEBOOK (window->priv->notebook));
-  if (G_UNLIKELY (npages == 0))
-    {
-      /* no tabs, destroy the window */
-      gtk_widget_destroy (GTK_WIDGET (window));
-      return;
-    }
+  /* nothing to keep in order while the window goes away */
+  if (gtk_widget_in_destruction (GTK_WIDGET (window)))
+    return;
 
-  /* clear last_active tab if it has just been closed */
+  /* forget the tab if it was the active or the last active one */
   if (child == GTK_WIDGET (window->priv->last_active))
     window->priv->last_active = NULL;
+  if (child == GTK_WIDGET (window->priv->active))
+    window->priv->active = NULL;
+
+  /* closing all the tabs of a panel removes it */
+  if (G_UNLIKELY (gtk_notebook_get_n_pages (notebook) == 0))
+    {
+      list = terminal_panels_list (window->priv->panels);
+      n_panels = g_list_length (list);
+      g_list_free (list);
+
+      if (n_panels < 2)
+        {
+          /* no tabs, destroy the window */
+          gtk_widget_destroy (GTK_WIDGET (window));
+          return;
+        }
+
+      /* the action widget must not be destroyed along with the panel */
+      if (window->priv->action_widget != NULL
+          && gtk_widget_get_parent (window->priv->action_widget) == GTK_WIDGET (notebook))
+        gtk_notebook_set_action_widget (notebook, NULL, GTK_PACK_END);
+
+      new_page = terminal_panels_remove (window->priv->panels, GTK_WIDGET (notebook));
+      if (window->priv->notebook == GTK_WIDGET (notebook))
+        window->priv->notebook = new_page;
+      panel_removed = TRUE;
+      terminal_window_realize_screens (window);
+      terminal_window_place_action_widget (window);
+    }
 
   /* show the tabs when needed */
   terminal_window_notebook_show_tabs (window);
@@ -1816,29 +1854,99 @@ terminal_window_notebook_page_removed (GtkNotebook *notebook,
   /* send a signal about switching to another tab */
   new_page_num = gtk_notebook_get_current_page (GTK_NOTEBOOK (window->priv->notebook));
   new_page = gtk_notebook_get_nth_page (GTK_NOTEBOOK (window->priv->notebook), new_page_num);
-  terminal_window_notebook_page_switched (notebook, new_page, new_page_num, window);
+  if (new_page != NULL)
+    terminal_window_notebook_page_switched (GTK_NOTEBOOK (window->priv->notebook), new_page, new_page_num, window);
+
+  /* rearranging the panels takes the focus away */
+  if (panel_removed && window->priv->active != NULL)
+    terminal_screen_focus (window->priv->active);
 
   /* update the go-to accelerators */
   if (window->priv->tabs_menu != NULL)
     terminal_window_update_tabs_menu (window, window->priv->tabs_menu);
+
+  terminal_window_update_panel_styles (window);
 }
 
 
 
-static gboolean
-terminal_window_notebook_event_in_allocation (gint event_x,
-                                              gint event_y,
-                                              GtkWidget *widget)
+/* shows or hides the drop indicator of the window under a dragged tab */
+static void
+terminal_window_drag_show (TerminalWindow *window,
+                           TerminalWindow *target,
+                           const TerminalDrop *drop)
 {
-  GtkAllocation allocation;
+  if (window->priv->drop_window != NULL && window->priv->drop_window != target)
+    terminal_panels_show_indicator (window->priv->drop_window->priv->panels, NULL);
 
-  gtk_widget_get_allocation (widget, &allocation);
+  g_set_weak_pointer (&window->priv->drop_window, target);
 
-  if (event_x >= allocation.x && event_x <= allocation.x + allocation.width
-      && event_y >= allocation.y && event_y <= allocation.y + allocation.height)
+  if (target != NULL)
+    terminal_panels_show_indicator (target->priv->panels, drop);
+}
+
+
+
+/* forgets about a pressed or dragged tab */
+static void
+terminal_window_drag_end (TerminalWindow *window)
+{
+  terminal_window_drag_show (window, NULL, NULL);
+  g_clear_weak_pointer (&window->priv->drag_screen);
+  window->priv->dragging = FALSE;
+}
+
+
+
+/*
+ * Works out where the dragged tab would go if dropped where the pointer is.
+ * "target" is set to the window of the drop, or to NULL if dropping would do
+ * nothing. Returns TRUE if the pointer is outside of all of our windows.
+ */
+static gboolean
+terminal_window_drag_locate (TerminalWindow *window,
+                             GdkEvent *event,
+                             gdouble x_root,
+                             gdouble y_root,
+                             TerminalWindow **target,
+                             TerminalDrop *drop)
+{
+  GdkWindow *gdk_window, *own_window;
+  GdkRectangle frame;
+  gpointer widget = NULL;
+  gint x, y, panel_x, panel_y;
+  gdouble parent_x, parent_y;
+
+  *target = NULL;
+
+  gdk_window = gdk_device_get_window_at_position (gdk_event_get_device (event), &x, &y);
+  if (gdk_window == NULL)
     {
-      return TRUE;
+      /* the title bar and the borders are not ours either, but they are not "outside" */
+      own_window = gtk_widget_get_window (GTK_WIDGET (window));
+      gdk_window_get_frame_extents (own_window, &frame);
+      return !(x_root >= frame.x && x_root < frame.x + frame.width
+               && y_root >= frame.y && y_root < frame.y + frame.height);
     }
+
+  /* translate into the coordinates of the toplevel window */
+  while (gdk_window_get_window_type (gdk_window) == GDK_WINDOW_CHILD
+         || gdk_window_get_window_type (gdk_window) == GDK_WINDOW_OFFSCREEN)
+    {
+      gdk_window_coords_to_parent (gdk_window, x, y, &parent_x, &parent_y);
+      x = parent_x;
+      y = parent_y;
+      gdk_window = gdk_window_get_effective_parent (gdk_window);
+    }
+
+  gdk_window_get_user_data (gdk_window, &widget);
+  if (widget == NULL || !TERMINAL_IS_WINDOW (widget))
+    return FALSE;
+
+  if (gtk_widget_translate_coordinates (widget, TERMINAL_WINDOW (widget)->priv->panels, x, y, &panel_x, &panel_y)
+      && terminal_panels_locate (TERMINAL_WINDOW (widget)->priv->panels, panel_x, panel_y,
+                                 GTK_WIDGET (window->priv->drag_screen), drop))
+    *target = TERMINAL_WINDOW (widget);
 
   return FALSE;
 }
@@ -1850,25 +1958,50 @@ terminal_window_notebook_button_press_event (GtkNotebook *notebook,
                                              GdkEventButton *event,
                                              TerminalWindow *window)
 {
-  GtkWidget *page, *label, *menu;
-  gint page_num = 0;
+  GtkWidget *page, *menu;
   gboolean close_middle_click;
-  gint x, y;
+  gint x = 0, y = 0;
+  gdouble window_x = event->x, window_y = event->y, parent_x, parent_y;
+  GdkWindow *gdk_window;
+  GtkWidget *toplevel = GTK_WIDGET (window);
 
   g_return_val_if_fail (TERMINAL_IS_WINDOW (window), FALSE);
   g_return_val_if_fail (GTK_IS_NOTEBOOK (notebook), FALSE);
 
-  gdk_window_get_position (event->window, &x, &y);
-  x += event->x;
-  y += event->y;
+  /* the position of the pointer, in the coordinates of the window */
+  for (gdk_window = event->window;
+       gdk_window != NULL && gdk_window != gtk_widget_get_window (toplevel);
+       gdk_window = gdk_window_get_effective_parent (gdk_window))
+    {
+      gdk_window_coords_to_parent (gdk_window, window_x, window_y, &parent_x, &parent_y);
+      window_x = parent_x;
+      window_y = parent_y;
+    }
+  x = window_x;
+  y = window_y;
+
+  page = terminal_panels_tab_at (GTK_WIDGET (notebook), toplevel, x, y);
+
+  /* pressing on a panel's tabs makes it the active one */
+  if (event->button != 2)
+    terminal_window_set_active_panel (window, GTK_WIDGET (notebook));
 
   if (event->button == 1)
     {
-      if (event->type == GDK_2BUTTON_PRESS)
+      if (event->type == GDK_BUTTON_PRESS && page != NULL)
         {
+          /* this may turn into a drag */
+          terminal_window_drag_end (window);
+          g_set_weak_pointer (&window->priv->drag_screen, TERMINAL_SCREEN (page));
+          window->priv->drag_x = event->x_root;
+          window->priv->drag_y = event->y_root;
+        }
+      else if (event->type == GDK_2BUTTON_PRESS)
+        {
+          terminal_window_drag_end (window);
+
           /* check if the user double-clicked on the label */
-          label = gtk_notebook_get_tab_label (notebook, GTK_WIDGET (window->priv->active));
-          if (terminal_window_notebook_event_in_allocation (x, y, label))
+          if (page != NULL && page == GTK_WIDGET (window->priv->active))
             {
               terminal_window_action_set_title (window);
               return TRUE;
@@ -1877,16 +2010,7 @@ terminal_window_notebook_button_press_event (GtkNotebook *notebook,
     }
   else if (event->type == GDK_BUTTON_PRESS && event->button <= 3)
     {
-      /* select the page the user clicked on */
-      while ((page = gtk_notebook_get_nth_page (notebook, page_num)) != NULL)
-        {
-          label = gtk_notebook_get_tab_label (notebook, page);
-          if (terminal_window_notebook_event_in_allocation (x, y, label))
-            break;
-          page_num++;
-        }
-
-      /* leave if somehow no tab was found */
+      /* leave if no tab was clicked */
       if (G_UNLIKELY (page == NULL))
         return FALSE;
 
@@ -1901,7 +2025,7 @@ terminal_window_notebook_button_press_event (GtkNotebook *notebook,
       else
         {
           /* update the current tab before we show the menu */
-          gtk_notebook_set_current_page (notebook, page_num);
+          gtk_notebook_set_current_page (notebook, gtk_notebook_page_num (notebook, page));
 
           /* show the tab menu */
           menu = gtk_menu_new ();
@@ -1918,12 +2042,189 @@ terminal_window_notebook_button_press_event (GtkNotebook *notebook,
 
 
 static gboolean
+terminal_window_notebook_motion_notify_event (GtkNotebook *notebook,
+                                              GdkEventMotion *event,
+                                              TerminalWindow *window)
+{
+  TerminalWindow *target;
+  TerminalDrop drop;
+  gint threshold;
+
+  if (window->priv->drag_screen == NULL)
+    return FALSE;
+
+  /* the release got lost */
+  if ((event->state & GDK_BUTTON1_MASK) == 0)
+    {
+      terminal_window_drag_end (window);
+      return FALSE;
+    }
+
+  if (!window->priv->dragging)
+    {
+      g_object_get (gtk_widget_get_settings (GTK_WIDGET (window)), "gtk-dnd-drag-threshold", &threshold, NULL);
+      if (ABS (event->x_root - window->priv->drag_x) < threshold
+          && ABS (event->y_root - window->priv->drag_y) < threshold)
+        return FALSE;
+
+      window->priv->dragging = TRUE;
+    }
+
+  terminal_window_drag_locate (window, (GdkEvent *) event, event->x_root, event->y_root, &target, &drop);
+  terminal_window_drag_show (window, target, &drop);
+
+  return TRUE;
+}
+
+
+
+static gboolean
+terminal_window_notebook_grab_broken_event (GtkNotebook *notebook,
+                                            GdkEvent *event,
+                                            TerminalWindow *window)
+{
+  terminal_window_drag_end (window);
+  return FALSE;
+}
+
+
+
+/* a drop that is about to be carried out */
+typedef struct
+{
+  TerminalWindow *window;
+  TerminalScreen *screen;
+  TerminalWindow *target; /* NULL to detach the tab into a new window */
+  TerminalDrop drop;
+  gint x, y;
+} PendingDrop;
+
+
+
+static void
+terminal_window_move_screen (TerminalWindow *window,
+                             TerminalScreen *screen,
+                             TerminalWindow *target,
+                             const TerminalDrop *drop)
+{
+  GtkWidget *source = gtk_widget_get_parent (GTK_WIDGET (screen));
+  GtkWidget *destination = drop->notebook;
+  gint position = drop->index;
+
+  if (drop->zone == TERMINAL_DROP_TAB && destination == source)
+    {
+      gtk_notebook_reorder_child (GTK_NOTEBOOK (source), GTK_WIDGET (screen), position);
+      terminal_window_set_active_panel (target, source);
+      terminal_screen_focus (screen);
+      return;
+    }
+
+  if (drop->zone != TERMINAL_DROP_TAB)
+    {
+      /* make a new panel beside the one the tab was dropped on */
+      destination = terminal_window_new_panel (target);
+      target->priv->split_geometry = TRUE;
+      gtk_window_set_geometry_hints (GTK_WINDOW (target), NULL, NULL, 0);
+      terminal_panels_split (target->priv->panels, drop->notebook, destination, drop->zone);
+      terminal_window_realize_screens (target);
+      terminal_window_place_action_widget (target);
+      position = 0;
+    }
+
+  g_object_ref (G_OBJECT (screen));
+  g_object_ref (G_OBJECT (window));
+  g_object_ref (G_OBJECT (target));
+
+  terminal_window_set_active_panel (target, destination);
+
+  /* this removes the source panel if it is left empty, and its window if that was the last one */
+  gtk_notebook_detach_tab (GTK_NOTEBOOK (source), GTK_WIDGET (screen));
+  terminal_window_add_to_panel (target, destination, screen, position);
+
+  if (window != target)
+    gtk_window_present (GTK_WINDOW (target));
+
+  g_object_unref (G_OBJECT (target));
+  g_object_unref (G_OBJECT (window));
+  g_object_unref (G_OBJECT (screen));
+}
+
+
+
+/*
+ * Dropping rearranges widgets, so it waits until the notebook that got the button
+ * release is done with it. Anything may have been closed in the meantime.
+ */
+static gboolean
+terminal_window_drop_idle (gpointer data)
+{
+  PendingDrop *pending = data;
+  GList *list;
+  gboolean valid;
+
+  valid = !gtk_widget_in_destruction (GTK_WIDGET (pending->window))
+          && gtk_widget_get_toplevel (GTK_WIDGET (pending->screen)) == GTK_WIDGET (pending->window);
+
+  if (valid && pending->target == NULL)
+    {
+      terminal_window_detach_screen (pending->window, pending->screen, pending->x, pending->y);
+    }
+  else if (valid)
+    {
+      list = terminal_panels_list (pending->target->priv->panels);
+      valid = g_list_find (list, pending->drop.notebook) != NULL;
+      g_list_free (list);
+
+      if (valid)
+        terminal_window_move_screen (pending->window, pending->screen, pending->target, &pending->drop);
+    }
+
+  g_object_unref (pending->window);
+  g_object_unref (pending->screen);
+  g_clear_object (&pending->target);
+  g_clear_object (&pending->drop.notebook);
+  g_free (pending);
+
+  return G_SOURCE_REMOVE;
+}
+
+
+
+static gboolean
 terminal_window_notebook_button_release_event (GtkNotebook *notebook,
                                                GdkEventButton *event,
                                                TerminalWindow *window)
 {
+  TerminalWindow *target;
+  TerminalDrop drop;
+  PendingDrop *pending;
+  gboolean outside;
+
   g_return_val_if_fail (TERMINAL_IS_WINDOW (window), FALSE);
   g_return_val_if_fail (GTK_IS_NOTEBOOK (notebook), FALSE);
+
+  if (event->button == 1 && window->priv->dragging && window->priv->drag_screen != NULL)
+    {
+      outside = terminal_window_drag_locate (window, (GdkEvent *) event, event->x_root, event->y_root, &target, &drop);
+      if (outside || target != NULL)
+        {
+          pending = g_new0 (PendingDrop, 1);
+          pending->window = g_object_ref (window);
+          pending->screen = g_object_ref (window->priv->drag_screen);
+          if (target != NULL)
+            {
+              pending->target = g_object_ref (target);
+              pending->drop = drop;
+              g_object_ref (pending->drop.notebook);
+            }
+          pending->x = event->x_root;
+          pending->y = event->y_root;
+          g_idle_add (terminal_window_drop_idle, pending);
+        }
+    }
+
+  if (event->button == 1)
+    terminal_window_drag_end (window);
 
   if (G_LIKELY (window->priv->active != NULL))
     terminal_screen_focus (window->priv->active);
@@ -1984,125 +2285,33 @@ terminal_window_notebook_scroll_event (GtkNotebook *notebook,
 
 
 
+/* moves a terminal into a new window, placed at the given screen position unless it is -1, -1 */
 static void
-terminal_window_notebook_drag_data_received (GtkWidget *widget,
-                                             GdkDragContext *context,
-                                             gint x,
-                                             gint y,
-                                             GtkSelectionData *selection_data,
-                                             guint info,
-                                             guint time,
-                                             TerminalWindow *window)
+terminal_window_detach_screen (TerminalWindow *window,
+                               TerminalScreen *screen,
+                               gint x,
+                               gint y)
 {
-  GtkWidget *notebook;
-  GtkWidget *screen;
-  gint i, n_pages;
-  gboolean succeed = FALSE;
+  GList *list = terminal_window_get_screens (window);
+  guint n_tabs = g_list_length (list);
 
-  g_return_if_fail (TERMINAL_IS_WINDOW (window));
-  g_return_if_fail (widget == NULL || TERMINAL_IS_SCREEN (widget));
-
-  /* check */
-  if (G_LIKELY (info == TARGET_GTK_NOTEBOOK_TAB))
-    {
-      /* drag data received on window widget other than screen */
-      if (widget == NULL)
-        widget = GTK_WIDGET (window->priv->active);
-
-      /* get the source notebook (other window) */
-      notebook = gtk_drag_get_source_widget (context);
-      g_return_if_fail (GTK_IS_NOTEBOOK (notebook));
-
-      /* get the dragged screen: selection_data's data is a (GtkWidget **) screen */
-      memcpy (&screen, gtk_selection_data_get_data (selection_data), sizeof (screen));
-      if (!TERMINAL_IS_SCREEN (screen))
-        goto leave;
-
-      /* leave if we dropped in the same screen and there is only one
-       * page in the notebook (window will close before we insert) */
-      if (gtk_notebook_get_n_pages (GTK_NOTEBOOK (notebook)) < 2 && screen == widget)
-        goto leave;
-
-      /* figure out where to insert the tab in the notebook */
-      n_pages = gtk_notebook_get_n_pages (GTK_NOTEBOOK (window->priv->notebook));
-      for (i = 0; i < n_pages; i++)
-        {
-          /* get the child label */
-          GtkAllocation allocation;
-          GtkWidget *child = gtk_notebook_get_nth_page (GTK_NOTEBOOK (window->priv->notebook), i);
-          GtkWidget *label = gtk_notebook_get_tab_label (GTK_NOTEBOOK (window->priv->notebook), child);
-          gtk_widget_get_allocation (label, &allocation);
-
-          /* break if we have a matching drop position */
-          if (x < (allocation.x + allocation.width / 2))
-            break;
-        }
-
-      if (notebook == window->priv->notebook)
-        {
-          /* if we're in the same notebook, don't risk anything and do a
-           * simple reorder */
-          gtk_notebook_reorder_child (GTK_NOTEBOOK (notebook), screen, i);
-        }
-      else
-        {
-          /* take a reference */
-          g_object_ref (G_OBJECT (screen));
-          g_object_ref (G_OBJECT (window));
-
-          /* remove the document from the source notebook */
-          gtk_notebook_detach_tab (GTK_NOTEBOOK (notebook), screen);
-
-          /* add the screen to the new window */
-          terminal_window_add (window, TERMINAL_SCREEN (screen));
-
-          /* move the child to the correct position */
-          gtk_notebook_reorder_child (GTK_NOTEBOOK (window->priv->notebook), screen, i);
-
-          /* release reference */
-          g_object_unref (G_OBJECT (screen));
-          g_object_unref (G_OBJECT (window));
-        }
-
-      /* looks like everything worked out */
-      succeed = TRUE;
-    }
-
-  /* finish the drag */
-leave:
-  gtk_drag_finish (context, succeed, FALSE, time);
-}
-
-
-
-static GtkNotebook *
-terminal_window_notebook_create_window (GtkNotebook *notebook,
-                                        GtkWidget *child,
-                                        gint x,
-                                        gint y,
-                                        TerminalWindow *window)
-{
-  g_return_val_if_fail (TERMINAL_IS_WINDOW (window), NULL);
-  g_return_val_if_fail (TERMINAL_IS_SCREEN (child), NULL);
-  g_return_val_if_fail (notebook == GTK_NOTEBOOK (window->priv->notebook), NULL);
+  g_list_free (list);
 
   /* only create new window when there are more then 2 tabs (bug #2686) */
-  if (gtk_notebook_get_n_pages (notebook) >= 2)
-    {
-      /* take a reference */
-      g_object_ref (G_OBJECT (child));
+  if (n_tabs < 2)
+    return;
 
-      /* remove screen from active window */
-      gtk_notebook_detach_tab (notebook, child);
+  /* take a reference */
+  g_object_ref (G_OBJECT (screen));
 
-      /* create new window with the screen */
-      g_signal_emit (G_OBJECT (window), window_signals[NEW_WINDOW_WITH_SCREEN], 0, TERMINAL_SCREEN (child), x, y);
+  /* remove screen from its panel */
+  gtk_notebook_detach_tab (GTK_NOTEBOOK (gtk_widget_get_parent (GTK_WIDGET (screen))), GTK_WIDGET (screen));
 
-      /* release our reference */
-      g_object_unref (G_OBJECT (child));
-    }
+  /* create new window with the screen */
+  g_signal_emit (G_OBJECT (window), window_signals[NEW_WINDOW_WITH_SCREEN], 0, screen, x, y);
 
-  return NULL;
+  /* release our reference */
+  g_object_unref (G_OBJECT (screen));
 }
 
 
@@ -2115,6 +2324,10 @@ terminal_window_get_context_menu (TerminalScreen *screen,
   GList *children, *lp;
 
   g_return_val_if_fail (TERMINAL_IS_WINDOW (window), NULL);
+
+  /* the menu's actions are for the active terminal */
+  terminal_window_set_active_panel (window, gtk_widget_get_parent (GTK_WIDGET (screen)));
+  terminal_screen_focus (screen);
 
   context_menu = g_object_new (GTK_TYPE_MENU, NULL);
 
@@ -2300,7 +2513,8 @@ terminal_window_action_undo_close_tab (TerminalWindow *window)
   if (!tab_attr->active)
     {
       gint page_num = gtk_notebook_page_num (GTK_NOTEBOOK (window->priv->notebook), current);
-      gtk_notebook_set_current_page (GTK_NOTEBOOK (window->priv->notebook), page_num);
+      if (page_num >= 0)
+        gtk_notebook_set_current_page (GTK_NOTEBOOK (window->priv->notebook), page_num);
     }
 
   /* free info */
@@ -2317,9 +2531,7 @@ static gboolean
 terminal_window_action_detach_tab (TerminalWindow *window)
 {
   if (G_LIKELY (window->priv->active != NULL))
-    terminal_window_notebook_create_window (GTK_NOTEBOOK (window->priv->notebook),
-                                            GTK_WIDGET (window->priv->active),
-                                            -1, -1, window);
+    terminal_window_detach_screen (window, window->priv->active, -1, -1);
   return TRUE;
 }
 
@@ -2437,15 +2649,13 @@ copy_input_popover_do_copy (GtkWidget *popover,
                             GtkWidget *entry)
 {
   TerminalWindow *window = TERMINAL_WINDOW (gtk_widget_get_toplevel (popover));
-  GtkNotebook *notebook = GTK_NOTEBOOK (window->priv->notebook);
-  gint n, npages = gtk_notebook_get_n_pages (notebook);
+  GList *list, *lp;
 
   /* copy the input to all tabs */
-  for (n = 0; n < npages; n++)
-    {
-      TerminalScreen *screen = TERMINAL_SCREEN (gtk_notebook_get_nth_page (notebook, n));
-      terminal_screen_feed_text (screen, gtk_entry_get_text (GTK_ENTRY (entry)));
-    }
+  list = terminal_window_get_screens (window);
+  for (lp = list; lp != NULL; lp = lp->next)
+    terminal_screen_feed_text (TERMINAL_SCREEN (lp->data), gtk_entry_get_text (GTK_ENTRY (entry)));
+  g_list_free (list);
 }
 
 
@@ -2708,9 +2918,13 @@ terminal_window_action_last_active_tab (TerminalWindow *window)
 {
   if (window->priv->last_active != NULL)
     {
-      GtkNotebook *notebook = GTK_NOTEBOOK (window->priv->notebook);
-      gint page_num = gtk_notebook_page_num (notebook, GTK_WIDGET (window->priv->last_active));
-      gtk_notebook_set_current_page (notebook, page_num);
+      TerminalScreen *screen = window->priv->last_active;
+      GtkWidget *notebook = gtk_widget_get_parent (GTK_WIDGET (screen));
+      gint page_num = gtk_notebook_page_num (GTK_NOTEBOOK (notebook), GTK_WIDGET (screen));
+
+      gtk_notebook_set_current_page (GTK_NOTEBOOK (notebook), page_num);
+      terminal_window_set_active_panel (window, notebook);
+      terminal_screen_focus (screen);
     }
 
   return TRUE;
@@ -3150,18 +3364,13 @@ terminal_window_action_do_nothing (TerminalWindow *window)
 static void
 terminal_window_zoom_update_screens (TerminalWindow *window)
 {
-  gint npages, n;
-  TerminalScreen *screen;
-
-  g_return_if_fail (GTK_IS_NOTEBOOK (window->priv->notebook));
+  GList *list, *lp;
 
   /* walk the tabs */
-  npages = gtk_notebook_get_n_pages (GTK_NOTEBOOK (window->priv->notebook));
-  for (n = 0; n < npages; n++)
-    {
-      screen = TERMINAL_SCREEN (gtk_notebook_get_nth_page (GTK_NOTEBOOK (window->priv->notebook), n));
-      terminal_screen_update_font (screen);
-    }
+  list = terminal_window_get_screens (window);
+  for (lp = list; lp != NULL; lp = lp->next)
+    terminal_screen_update_font (TERMINAL_SCREEN (lp->data));
+  g_list_free (list);
 }
 
 
@@ -3207,7 +3416,7 @@ static void
 terminal_window_do_close_tab (TerminalScreen *screen,
                               TerminalWindow *window)
 {
-  GtkNotebook *notebook = GTK_NOTEBOOK (window->priv->notebook);
+  GtkNotebook *notebook = GTK_NOTEBOOK (gtk_widget_get_parent (GTK_WIDGET (screen)));
 
   /* store attrs of the tab being closed */
   TerminalTabAttr *tab_attr = terminal_tab_attr_new ();
@@ -3228,7 +3437,8 @@ terminal_window_do_close_tab (TerminalScreen *screen,
   if (screen == window->priv->active && window->priv->last_active != NULL)
     {
       gint page_num = gtk_notebook_page_num (notebook, GTK_WIDGET (window->priv->last_active));
-      gtk_notebook_set_current_page (notebook, page_num);
+      if (page_num >= 0)
+        gtk_notebook_set_current_page (notebook, page_num);
     }
 
   /* reconnect the accels of the active terminal */
@@ -3344,11 +3554,261 @@ terminal_window_new (const gchar *role,
   window->is_fullscreen = fullscreen && window->fullscreen_supported;
 
   /* property that is not suitable for init */
+  window->priv->bind_tab_position = TRUE;
   g_object_bind_property (G_OBJECT (window->priv->preferences), "misc-tab-position",
                           G_OBJECT (window->priv->notebook), "tab-pos",
                           G_BINDING_SYNC_CREATE);
 
   return GTK_WIDGET (window);
+}
+
+
+
+/* a notebook for one panel of the window; it is not yet part of the panel area */
+static GtkWidget *
+terminal_window_new_panel (TerminalWindow *window)
+{
+  GtkWidget *notebook;
+  gboolean always_show_tabs;
+
+  g_object_get (G_OBJECT (window->priv->preferences), "misc-always-show-tabs", &always_show_tabs, NULL);
+#if LIBXFCE4UI_CHECK_VERSION(4, 21, 1)
+  notebook = g_object_new (XFCE_TYPE_NOTEBOOK,
+#else
+  notebook = g_object_new (GTK_TYPE_NOTEBOOK,
+#endif
+                           "scrollable", TRUE,
+                           "show-border", window->priv->show_border,
+                           "show-tabs", always_show_tabs,
+                           NULL);
+  gtk_widget_add_events (notebook, GDK_SCROLL_MASK);
+  gtk_widget_set_name (notebook, NOTEBOOK_NAME);
+
+  if (window->priv->drop_down)
+    gtk_notebook_set_tab_pos (GTK_NOTEBOOK (notebook), GTK_POS_BOTTOM);
+  else if (window->priv->bind_tab_position)
+    g_object_bind_property (G_OBJECT (window->priv->preferences), "misc-tab-position",
+                            G_OBJECT (notebook), "tab-pos",
+                            G_BINDING_SYNC_CREATE);
+
+  /* signals */
+  g_signal_connect (G_OBJECT (notebook), "switch-page",
+                    G_CALLBACK (terminal_window_notebook_page_switched), window);
+  g_signal_connect (G_OBJECT (notebook), "page-removed",
+                    G_CALLBACK (terminal_window_notebook_page_removed), window);
+  g_signal_connect (G_OBJECT (notebook), "page-added",
+                    G_CALLBACK (terminal_window_notebook_page_added), window);
+  g_signal_connect (G_OBJECT (notebook), "button-press-event",
+                    G_CALLBACK (terminal_window_notebook_button_press_event), window);
+  g_signal_connect (G_OBJECT (notebook), "button-release-event",
+                    G_CALLBACK (terminal_window_notebook_button_release_event), window);
+  g_signal_connect (G_OBJECT (notebook), "motion-notify-event",
+                    G_CALLBACK (terminal_window_notebook_motion_notify_event), window);
+  g_signal_connect (G_OBJECT (notebook), "grab-broken-event",
+                    G_CALLBACK (terminal_window_notebook_grab_broken_event), window);
+#if !LIBXFCE4UI_CHECK_VERSION(4, 21, 1)
+  g_signal_connect (G_OBJECT (notebook), "scroll-event",
+                    G_CALLBACK (terminal_window_notebook_scroll_event), window);
+#endif
+
+  gtk_widget_show (notebook);
+
+  return notebook;
+}
+
+
+
+/* makes the panel of "notebook" the one that new tabs and the window's actions are for */
+static void
+terminal_window_set_active_panel (TerminalWindow *window,
+                                  GtkWidget *notebook)
+{
+  GtkNotebook *book = GTK_NOTEBOOK (notebook);
+  gint page_num;
+
+  if (window->priv->notebook == notebook)
+    return;
+
+  window->priv->notebook = notebook;
+
+  /* a panel that was just made has no tab yet */
+  page_num = gtk_notebook_get_current_page (book);
+  if (page_num >= 0)
+    {
+      terminal_window_notebook_page_switched (book, gtk_notebook_get_nth_page (book, page_num), page_num, window);
+      terminal_window_update_goto_accels (window);
+    }
+
+  terminal_window_update_panel_styles (window);
+}
+
+
+
+static void
+terminal_window_set_focus (GtkWindow *gtk_window,
+                           GtkWidget *widget)
+{
+  TerminalWindow *window = TERMINAL_WINDOW (gtk_window);
+
+  if (widget == NULL || gtk_widget_in_destruction (GTK_WIDGET (window)))
+    return;
+
+  /* the focus went into a terminal: its panel is the active one now */
+  widget = gtk_widget_get_ancestor (widget, TERMINAL_TYPE_SCREEN);
+  if (widget != NULL && GTK_IS_NOTEBOOK (gtk_widget_get_parent (widget)))
+    terminal_window_set_active_panel (window, gtk_widget_get_parent (widget));
+}
+
+
+
+static void
+terminal_window_add_to_panel (TerminalWindow *window,
+                              GtkWidget *notebook,
+                              TerminalScreen *screen,
+                              gint position)
+{
+  GtkWidget *label;
+  gint page;
+
+  /* show the terminal screen first: see bug #13263*/
+  gtk_widget_show (GTK_WIDGET (screen));
+
+  /* create the tab label */
+  label = terminal_screen_get_tab_label (screen);
+
+  page = gtk_notebook_insert_page (GTK_NOTEBOOK (notebook), GTK_WIDGET (screen), label, position);
+  gtk_container_child_set (GTK_CONTAINER (notebook), GTK_WIDGET (screen), "tab-expand", TRUE, NULL);
+  gtk_container_child_set (GTK_CONTAINER (notebook), GTK_WIDGET (screen), "tab-fill", TRUE, NULL);
+
+  /* update scrollbar visibility */
+  if (window->priv->scrollbar_visibility != TERMINAL_VISIBILITY_DEFAULT)
+    terminal_screen_update_scrolling_bar (screen);
+
+  /* switch to the new tab */
+  gtk_notebook_set_current_page (GTK_NOTEBOOK (notebook), page);
+
+  /* the first tab of a new panel is current before it is switched to */
+  if (notebook == window->priv->notebook && window->priv->active != screen)
+    {
+      terminal_window_notebook_page_switched (GTK_NOTEBOOK (notebook), GTK_WIDGET (screen), page, window);
+      terminal_window_update_goto_accels (window);
+    }
+
+  terminal_window_update_panel_styles (window);
+
+  /* focus the terminal */
+  terminal_screen_focus (screen);
+}
+
+
+
+/* the terminals of all panels; free the list with g_list_free() */
+static GList *
+terminal_window_get_screens (TerminalWindow *window)
+{
+  GList *panels, *lp;
+  GList *screens = NULL;
+
+  panels = terminal_panels_list (window->priv->panels);
+  for (lp = panels; lp != NULL; lp = lp->next)
+    screens = g_list_concat (screens, gtk_container_get_children (GTK_CONTAINER (lp->data)));
+  g_list_free (panels);
+
+  return screens;
+}
+
+
+
+/*
+ * Rearranging panels unrealizes their terminals, and a hidden tab is not realized
+ * again by itself. The rest of the code expects every tab to be realized.
+ */
+static void
+terminal_window_realize_screens (TerminalWindow *window)
+{
+  GList *list, *lp;
+
+  if (!gtk_widget_get_realized (GTK_WIDGET (window)))
+    return;
+
+  list = terminal_window_get_screens (window);
+  for (lp = list; lp != NULL; lp = lp->next)
+    gtk_widget_realize (GTK_WIDGET (lp->data));
+  g_list_free (list);
+}
+
+
+
+/* dims the tabs of the panels that don't have the focus, to show where new tabs open */
+static void
+terminal_window_update_panel_styles (TerminalWindow *window)
+{
+  GList *panels, *lp;
+  GtkWidget *page;
+  gdouble opacity;
+  gint i;
+
+  panels = terminal_panels_list (window->priv->panels);
+  for (lp = panels; lp != NULL; lp = lp->next)
+    {
+      opacity = panels->next == NULL || lp->data == window->priv->notebook ? 1.0 : 0.5;
+      for (i = 0; (page = gtk_notebook_get_nth_page (lp->data, i)) != NULL; i++)
+        {
+          GtkWidget *label = gtk_notebook_get_tab_label (lp->data, page);
+          if (label != NULL)
+            gtk_widget_set_opacity (label, opacity);
+        }
+    }
+  g_list_free (panels);
+}
+
+
+
+/* keeps the action widget, if any, beside the tabs of the last panel */
+static void
+terminal_window_place_action_widget (TerminalWindow *window)
+{
+  GtkWidget *widget = window->priv->action_widget;
+  GtkWidget *parent, *last;
+  GList *panels;
+
+  if (widget == NULL)
+    return;
+
+  panels = terminal_panels_list (window->priv->panels);
+  last = g_list_last (panels)->data;
+  g_list_free (panels);
+
+  parent = gtk_widget_get_parent (widget);
+  if (parent == last)
+    return;
+
+  if (parent != NULL)
+    gtk_notebook_set_action_widget (GTK_NOTEBOOK (parent), NULL, GTK_PACK_END);
+  gtk_notebook_set_action_widget (GTK_NOTEBOOK (last), widget, GTK_PACK_END);
+}
+
+
+
+static gboolean
+terminal_window_restore_geometry (gpointer data)
+{
+  TerminalWindow *window = TERMINAL_WINDOW (data);
+
+  window->priv->geometry_idle_id = 0;
+
+  if (!gtk_widget_in_destruction (GTK_WIDGET (window))
+      && !terminal_window_is_split (window))
+    {
+      window->priv->split_geometry = FALSE;
+      if (window->priv->active != NULL
+          && !window->priv->drop_down
+          && gtk_widget_get_realized (GTK_WIDGET (window))
+          && gtk_widget_get_realized (GTK_WIDGET (window->priv->active)))
+        terminal_screen_set_window_geometry_hints (window->priv->active, GTK_WINDOW (window));
+    }
+
+  return G_SOURCE_REMOVE;
 }
 
 
@@ -3362,41 +3822,23 @@ void
 terminal_window_add (TerminalWindow *window,
                      TerminalScreen *screen)
 {
-  GtkWidget *label;
-  gint page, position = -1;
+  gint position = -1;
   gboolean adjacent;
 
   g_return_if_fail (TERMINAL_IS_WINDOW (window));
   g_return_if_fail (TERMINAL_IS_SCREEN (screen));
 
-  /* show the terminal screen first: see bug #13263*/
-  gtk_widget_show (GTK_WIDGET (screen));
-
-  /* create the tab label */
-  label = terminal_screen_get_tab_label (screen);
-
   /* determine the tab position */
   g_object_get (G_OBJECT (window->priv->preferences), "misc-new-tab-adjacent", &adjacent, NULL);
-  if (G_UNLIKELY (adjacent))
-    position = gtk_notebook_page_num (GTK_NOTEBOOK (window->priv->notebook), GTK_WIDGET (window->priv->active)) + 1;
+  if (G_UNLIKELY (adjacent && window->priv->active != NULL))
+    {
+      position = gtk_notebook_page_num (GTK_NOTEBOOK (window->priv->notebook), GTK_WIDGET (window->priv->active));
+      if (position >= 0)
+        position++;
+    }
 
-  page = gtk_notebook_insert_page (GTK_NOTEBOOK (window->priv->notebook), GTK_WIDGET (screen), label, position);
-  gtk_container_child_set (GTK_CONTAINER (window->priv->notebook), GTK_WIDGET (screen), "tab-expand", TRUE, NULL);
-  gtk_container_child_set (GTK_CONTAINER (window->priv->notebook), GTK_WIDGET (screen), "tab-fill", TRUE, NULL);
-
-  /* allow tab sorting and dnd */
-  gtk_notebook_set_tab_reorderable (GTK_NOTEBOOK (window->priv->notebook), GTK_WIDGET (screen), TRUE);
-  gtk_notebook_set_tab_detachable (GTK_NOTEBOOK (window->priv->notebook), GTK_WIDGET (screen), TRUE);
-
-  /* update scrollbar visibility */
-  if (window->priv->scrollbar_visibility != TERMINAL_VISIBILITY_DEFAULT)
-    terminal_screen_update_scrolling_bar (screen);
-
-  /* switch to the new tab */
-  gtk_notebook_set_current_page (GTK_NOTEBOOK (window->priv->notebook), page);
-
-  /* focus the terminal */
-  terminal_screen_focus (screen);
+  /* new tabs open in the active panel */
+  terminal_window_add_to_panel (window, window->priv->notebook, screen, position);
 }
 
 
@@ -3426,34 +3868,50 @@ terminal_window_get_active (TerminalWindow *window)
 void
 terminal_window_notebook_show_tabs (TerminalWindow *window)
 {
-  GtkNotebook *notebook = GTK_NOTEBOOK (window->priv->notebook);
-  gboolean show_tabs = TRUE;
-  gint npages;
+  gboolean show_tabs;
+  gboolean was_split;
+  GList *list, *lp;
 
   g_return_if_fail (TERMINAL_IS_WINDOW (window));
 
-  /* check preferences */
-  npages = gtk_notebook_get_n_pages (notebook);
-  if (npages < 2)
+  list = terminal_panels_list (window->priv->panels);
+  was_split = window->priv->split_geometry;
+
+  for (lp = list; lp != NULL; lp = lp->next)
     {
-      g_object_get (G_OBJECT (window->priv->preferences),
-                    window->priv->drop_down ? "dropdown-always-show-tabs" : "misc-always-show-tabs",
-                    &show_tabs,
-                    NULL);
+      GtkNotebook *notebook = GTK_NOTEBOOK (lp->data);
+
+      /* check preferences */
+      show_tabs = TRUE;
+      if (list->next == NULL && gtk_notebook_get_n_pages (notebook) < 2)
+        {
+          g_object_get (G_OBJECT (window->priv->preferences),
+                        window->priv->drop_down ? "dropdown-always-show-tabs" : "misc-always-show-tabs",
+                        &show_tabs,
+                        NULL);
+        }
+
+      /* set the visibility of the tabs */
+      if (gtk_notebook_get_show_tabs (notebook) != show_tabs)
+        {
+          /* store size; just after a split the size of a terminal says nothing about the window */
+          if (!was_split)
+            terminal_window_size_push (window);
+
+          /* show or hide the tabs */
+          gtk_notebook_set_show_tabs (notebook, show_tabs);
+
+          /* update the window geometry */
+          if (!was_split)
+            terminal_window_size_pop (window);
+        }
     }
 
-  /* set the visibility of the tabs */
-  if (gtk_notebook_get_show_tabs (notebook) != show_tabs)
-    {
-      /* store size */
-      terminal_window_size_push (window);
+  /* back to a single panel: the window can follow the character grid again */
+  if (was_split && list != NULL && list->next == NULL && window->priv->geometry_idle_id == 0)
+    window->priv->geometry_idle_id = g_idle_add_full (G_PRIORITY_LOW, terminal_window_restore_geometry, window, NULL);
 
-      /* show or hide the tabs */
-      gtk_notebook_set_show_tabs (notebook, show_tabs);
-
-      /* update the window geometry */
-      terminal_window_size_pop (window);
-    }
+  g_list_free (list);
 }
 
 
@@ -3483,6 +3941,15 @@ terminal_window_get_restart_command (TerminalWindow *window)
   if (G_LIKELY (window->priv->active != NULL))
     {
       terminal_screen_get_size (window->priv->active, &w, &h);
+      if (terminal_window_is_split (window))
+        {
+          /* the tabs are restored into one panel, so give the size of the whole panel area */
+          glong char_width, char_height;
+
+          terminal_screen_get_geometry (window->priv->active, &char_width, &char_height, NULL, NULL);
+          w = gtk_widget_get_allocated_width (window->priv->panels) / MAX (char_width, 1);
+          h = gtk_widget_get_allocated_height (window->priv->panels) / MAX (char_height, 1);
+        }
       result = g_slist_prepend (result, g_strdup_printf ("--geometry=%ldx%ld", w, h));
     }
 
@@ -3528,7 +3995,7 @@ terminal_window_get_restart_command (TerminalWindow *window)
     result = g_slist_prepend (result, g_strdup_printf ("--font=%s", window->priv->font));
 
   /* set restart commands of the tabs */
-  children = gtk_container_get_children (GTK_CONTAINER (window->priv->notebook));
+  children = terminal_window_get_screens (window);
   for (lp = children; lp != NULL; lp = lp->next)
     {
       if (lp != children)
@@ -3605,6 +4072,69 @@ GtkWidget *
 terminal_window_get_notebook (TerminalWindow *window)
 {
   return window->priv->notebook;
+}
+
+
+
+/**
+ * terminal_window_get_panel_area:
+ * @window  : A #TerminalWindow.
+ *
+ * Returns the widget holding all the panels.
+ **/
+GtkWidget *
+terminal_window_get_panel_area (TerminalWindow *window)
+{
+  return window->priv->panels;
+}
+
+
+
+/**
+ * terminal_window_is_split:
+ * @window  : A #TerminalWindow.
+ **/
+gboolean
+terminal_window_is_split (TerminalWindow *window)
+{
+  return window->priv->panels != NULL && terminal_panels_count (window->priv->panels) > 1;
+}
+
+
+
+/**
+ * terminal_window_set_action_widget:
+ * @window  : A #TerminalWindow.
+ * @widget  : A widget to show beside the tabs.
+ **/
+void
+terminal_window_set_action_widget (TerminalWindow *window,
+                                   GtkWidget *widget)
+{
+  g_return_if_fail (window->priv->action_widget == NULL);
+
+  window->priv->action_widget = GTK_WIDGET (g_object_ref_sink (widget));
+  terminal_window_place_action_widget (window);
+}
+
+
+
+/**
+ * terminal_window_set_show_border:
+ * @window      : A #TerminalWindow.
+ * @show_border : Whether the panels have a border.
+ **/
+void
+terminal_window_set_show_border (TerminalWindow *window,
+                                 gboolean show_border)
+{
+  GList *list, *lp;
+
+  window->priv->show_border = show_border;
+  list = terminal_panels_list (window->priv->panels);
+  for (lp = list; lp != NULL; lp = lp->next)
+    gtk_notebook_set_show_border (GTK_NOTEBOOK (lp->data), show_border);
+  g_list_free (list);
 }
 
 
@@ -3906,6 +4436,8 @@ terminal_window_update_file_menu (TerminalWindow *window,
 {
   GtkWidget *item;
   gint n_pages;
+  GList *screens;
+  guint n_tabs;
 
   g_return_if_fail (TERMINAL_IS_WINDOW (window));
 
@@ -3915,6 +4447,10 @@ terminal_window_update_file_menu (TerminalWindow *window,
   /* determine the number of pages */
   n_pages = gtk_notebook_get_n_pages (GTK_NOTEBOOK (window->priv->notebook));
 
+  screens = terminal_window_get_screens (window);
+  n_tabs = g_list_length (screens);
+  g_list_free (screens);
+
   terminal_window_menu_clean (GTK_MENU (menu));
   xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_NEW_TAB), G_OBJECT (window), GTK_MENU_SHELL (menu));
   xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_NEW_WINDOW), G_OBJECT (window), GTK_MENU_SHELL (menu));
@@ -3923,7 +4459,7 @@ terminal_window_update_file_menu (TerminalWindow *window,
   gtk_widget_set_sensitive (item, !g_queue_is_empty (window->priv->closed_tabs_list));
   xfce_gtk_menu_append_separator (GTK_MENU_SHELL (menu));
   item = xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_DETACH_TAB), G_OBJECT (window), GTK_MENU_SHELL (menu));
-  gtk_widget_set_sensitive (item, n_pages > 1);
+  gtk_widget_set_sensitive (item, n_tabs > 1);
   xfce_gtk_menu_append_separator (GTK_MENU_SHELL (menu));
   xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_CLOSE_TAB), G_OBJECT (window), GTK_MENU_SHELL (menu));
   item = xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_CLOSE_OTHER_TABS), G_OBJECT (window), GTK_MENU_SHELL (menu));

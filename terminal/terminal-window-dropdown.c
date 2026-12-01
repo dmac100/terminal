@@ -509,7 +509,7 @@ terminal_window_dropdown_init (TerminalWindowDropdown *dropdown)
 
   /* notebook buttons */
   hbox = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
-  gtk_notebook_set_action_widget (GTK_NOTEBOOK (terminal_window_get_notebook (window)), hbox, GTK_PACK_END);
+  terminal_window_set_action_widget (window, hbox);
 
   button = dropdown->keep_open = gtk_toggle_button_new ();
   gtk_box_pack_start (GTK_BOX (hbox), button, FALSE, FALSE, 0);
@@ -567,11 +567,13 @@ terminal_window_dropdown_finalize (GObject *object)
   if (dropdown->animation_timeout_id != 0)
     g_source_remove (dropdown->animation_timeout_id);
 
+#ifdef HAVE_GTK_LAYER_SHELL
   if (dropdown->set_monitor_idle_id != 0)
     g_source_remove (dropdown->set_monitor_idle_id);
 
   if (dropdown->monitor_removed_idle_id != 0)
     g_source_remove (dropdown->monitor_removed_idle_id);
+#endif
 
   if (dropdown->status_icon != NULL)
     g_object_unref (G_OBJECT (dropdown->status_icon));
@@ -680,8 +682,7 @@ terminal_window_dropdown_set_property (GObject *object,
       return;
 
     case PROP_DROPDOWN_SHOW_BORDERS:
-      gtk_notebook_set_show_border (GTK_NOTEBOOK (terminal_window_get_notebook (window)),
-                                    g_value_get_boolean (value));
+      terminal_window_set_show_border (window, g_value_get_boolean (value));
       return;
 
     default:
@@ -940,7 +941,7 @@ terminal_window_dropdown_animate_up (gpointer data)
   vbox_h = req1.height - step_size;
 
   /* sizes of the widgets that cannot be shrunk */
-  gtk_widget_get_preferred_size (terminal_window_get_notebook (window), &req1, NULL);
+  gtk_widget_get_preferred_size (terminal_window_get_panel_area (window), &req1, NULL);
   min_size = req1.height;
   min_size += terminal_window_get_menubar_height (window);
   min_size += terminal_window_get_toolbar_height (window);
