@@ -378,6 +378,9 @@ terminal_screen_init (TerminalScreen *screen)
   screen->cancellable = g_cancellable_new ();
 
   screen->terminal = g_object_new (TERMINAL_TYPE_WIDGET, NULL);
+  gtk_widget_add_events (screen->terminal, GDK_ENTER_NOTIFY_MASK);
+  g_signal_connect (G_OBJECT (screen->terminal), "enter-notify-event",
+                    G_CALLBACK (terminal_window_panel_enter_notify), NULL);
   g_signal_connect (G_OBJECT (screen->terminal), "child-exited",
                     G_CALLBACK (terminal_screen_vte_child_exited), screen);
   g_signal_connect (G_OBJECT (screen->terminal), "eof",

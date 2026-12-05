@@ -35,6 +35,11 @@ G_BEGIN_DECLS
 
 typedef struct _TerminalWindowPrivate TerminalWindowPrivate;
 
+gboolean
+terminal_window_panel_enter_notify (GtkWidget *widget,
+                                    GdkEventCrossing *event,
+                                    gpointer user_data);
+
 /* #XfceGtkActionEntrys provided by this widget */
 typedef enum
 {

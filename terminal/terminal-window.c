@@ -34,6 +34,7 @@
 
 #include <gdk/gdk.h>
 #include <libxfce4ui/libxfce4ui.h>
+#include <xfconf/xfconf.h>
 
 #include "terminal-encoding-action.h"
 #include "terminal-enum-types.h"
@@ -1953,10 +1954,52 @@ terminal_window_drag_locate (TerminalWindow *window,
 
 
 
+gboolean
+terminal_window_panel_enter_notify (GtkWidget *widget,
+                                    GdkEventCrossing *event,
+                                    gpointer user_data)
+{
+  GtkWidget *toplevel = gtk_widget_get_toplevel (widget);
+  TerminalWindow *window;
+  GtkWidget *notebook;
+  XfconfChannel *channel;
+  GtkWidget *page;
+  gint page_num;
+  gboolean click_to_focus = TRUE;
+
+  /* Ignore crossing events caused by grabs or movement within the same panel. */
+  if (!TERMINAL_IS_WINDOW (toplevel))
+    return FALSE;
+  window = TERMINAL_WINDOW (toplevel);
+  notebook = GTK_IS_NOTEBOOK (widget) ? widget : gtk_widget_get_ancestor (widget, GTK_TYPE_NOTEBOOK);
+  if (notebook == NULL || event->mode != GDK_CROSSING_NORMAL || event->detail == GDK_NOTIFY_INFERIOR
+      || !terminal_window_is_split (window) || window->priv->drag_screen != NULL)
+    return FALSE;
+
+  if (xfconf_init (NULL))
+    {
+      channel = xfconf_channel_get ("xfwm4");
+      click_to_focus = xfconf_channel_get_bool (channel, "/general/click_to_focus", TRUE);
+      xfconf_shutdown ();
+    }
+
+  if (!click_to_focus)
+    {
+      page_num = gtk_notebook_get_current_page (GTK_NOTEBOOK (notebook));
+      page = page_num < 0 ? NULL : gtk_notebook_get_nth_page (GTK_NOTEBOOK (notebook), page_num);
+      if (TERMINAL_IS_SCREEN (page))
+        terminal_screen_focus (TERMINAL_SCREEN (page));
+    }
+
+  return FALSE;
+}
+
+
+
 static gboolean
 terminal_window_notebook_button_press_event (GtkNotebook *notebook,
-                                             GdkEventButton *event,
-                                             TerminalWindow *window)
+                                              GdkEventButton *event,
+                                              TerminalWindow *window)
 {
   GtkWidget *page, *menu;
   gboolean close_middle_click;
@@ -3581,7 +3624,7 @@ terminal_window_new_panel (TerminalWindow *window)
                            "show-border", window->priv->show_border,
                            "show-tabs", always_show_tabs,
                            NULL);
-  gtk_widget_add_events (notebook, GDK_SCROLL_MASK);
+  gtk_widget_add_events (notebook, GDK_SCROLL_MASK | GDK_ENTER_NOTIFY_MASK);
   gtk_widget_set_name (notebook, NOTEBOOK_NAME);
 
   if (window->priv->drop_down)
@@ -3592,6 +3635,8 @@ terminal_window_new_panel (TerminalWindow *window)
                             G_BINDING_SYNC_CREATE);
 
   /* signals */
+  g_signal_connect (G_OBJECT (notebook), "enter-notify-event",
+                    G_CALLBACK (terminal_window_panel_enter_notify), NULL);
   g_signal_connect (G_OBJECT (notebook), "switch-page",
                     G_CALLBACK (terminal_window_notebook_page_switched), window);
   g_signal_connect (G_OBJECT (notebook), "page-removed",
