@@ -224,6 +224,9 @@ terminal_window_action_set_encoding (GtkAction *action,
                                      TerminalWindow *window);
 static gboolean
 terminal_window_action_new_tab (TerminalWindow *window);
+
+static gboolean
+terminal_window_action_new_split (TerminalWindow *window);
 static gboolean
 terminal_window_action_new_window (TerminalWindow *window);
 static gboolean
@@ -438,12 +441,22 @@ static XfceGtkActionEntry action_entries[] = {
   {
     TERMINAL_WINDOW_ACTION_NEW_TAB,
     "<Actions>/terminal-window/new-tab",
-    "<control><shift>t",
+    "<control>t",
     XFCE_GTK_IMAGE_MENU_ITEM,
     N_ ("Open _Tab"),
     N_ ("Open a new terminal tab"),
     "tab-new",
     G_CALLBACK (terminal_window_action_new_tab),
+  },
+  {
+    TERMINAL_WINDOW_ACTION_NEW_SPLIT,
+    "<Actions>/terminal-window/new-split",
+    "<control><shift>t",
+    XFCE_GTK_MENU_ITEM,
+    N_ ("Open Tab in _Right Split"),
+    N_ ("Open a new terminal tab in a split pane on the right"),
+    NULL,
+    G_CALLBACK (terminal_window_action_new_split),
   },
   {
     TERMINAL_WINDOW_ACTION_NEW_WINDOW,
@@ -2487,6 +2500,33 @@ terminal_window_action_new_tab (TerminalWindow *window)
 
 
 static gboolean
+terminal_window_action_new_split (TerminalWindow *window)
+{
+  TerminalScreen *terminal = TERMINAL_SCREEN (g_object_new (TERMINAL_TYPE_SCREEN, NULL));
+  GtkWidget *panel = terminal_window_new_panel (window);
+  gchar *directory = terminal_window_get_working_directory (window);
+
+  if (directory != NULL)
+    {
+      terminal_screen_set_working_directory (terminal, directory);
+      g_free (directory);
+    }
+
+  window->priv->split_geometry = TRUE;
+  gtk_window_set_geometry_hints (GTK_WINDOW (window), NULL, NULL, 0);
+  terminal_panels_split (window->priv->panels, window->priv->notebook, panel, TERMINAL_DROP_RIGHT);
+  terminal_window_realize_screens (window);
+  terminal_window_place_action_widget (window);
+  terminal_window_set_active_panel (window, panel);
+  terminal_window_add_to_panel (window, panel, terminal, 0);
+  terminal_screen_launch_child (terminal);
+
+  return TRUE;
+}
+
+
+
+static gboolean
 terminal_window_action_new_window (TerminalWindow *window)
 {
   gchar *directory = terminal_window_get_working_directory (window);
@@ -4498,6 +4538,7 @@ terminal_window_update_file_menu (TerminalWindow *window,
 
   terminal_window_menu_clean (GTK_MENU (menu));
   xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_NEW_TAB), G_OBJECT (window), GTK_MENU_SHELL (menu));
+  xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_NEW_SPLIT), G_OBJECT (window), GTK_MENU_SHELL (menu));
   xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_NEW_WINDOW), G_OBJECT (window), GTK_MENU_SHELL (menu));
   xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_OPEN_FOLDER), G_OBJECT (window), GTK_MENU_SHELL (menu));
   item = xfce_gtk_menu_item_new_from_action_entry (get_action_entry (TERMINAL_WINDOW_ACTION_UNDO_CLOSE_TAB), G_OBJECT (window), GTK_MENU_SHELL (menu));
